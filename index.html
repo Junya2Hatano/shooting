@@ -1,0 +1,602 @@
+﻿<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="utf-8">
+    <title>Canvas Shooting Game</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1.0">
+    <style>
+        :root {
+            color-scheme: dark;
+            font-family: "Segoe UI", sans-serif;
+        }
+        body {
+            margin: 0;
+            min-height: 100vh;
+            padding: 96px 12px 40px;
+            background: linear-gradient(180deg, #1e2d3b 0%, #0e141b 100%);
+            color: #e6eefc;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 12px;
+            box-sizing: border-box;
+            position: relative;
+        }
+        h1 {
+            font-weight: 600;
+            letter-spacing: 0.08em;
+            margin: 0 0 8px;
+        }
+        #hud {
+            position: absolute;
+            top: 16px;
+            left: 16px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px 16px;
+            font-size: 14px;
+            padding: 8px 14px;
+            border-radius: 10px;
+            background: rgba(9, 14, 22, 0.6);
+            box-shadow: 0 8px 18px rgba(0, 0, 0, 0.35);
+            backdrop-filter: blur(4px);
+        }
+        #hud span {
+            white-space: nowrap;
+        }
+        #info {
+            font-size: 14px;
+            text-align: center;
+            opacity: 0.85;
+            max-width: 480px;
+            line-height: 1.6;
+        }
+        canvas {
+            border: 2px solid rgba(255, 255, 255, 0.35);
+            background: linear-gradient(180deg, rgba(45, 71, 99, 0.35), rgba(12, 27, 43, 0.8));
+            max-width: 100%;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+            cursor: crosshair;
+            touch-action: none;
+        }
+    </style>
+</head>
+<body>
+    <div id="hud">
+        <span>Score: <strong id="score">0</strong></span>
+        <span>Lives: <strong id="lives">3</strong></span>
+        <span>Wave: <strong id="level">1</strong></span>
+        <span>Best: <strong id="best">0</strong></span>
+        <span>Game: <strong id="status">playing</strong></span>
+    </div>
+    <h1>Galactic Range</h1>
+    <canvas id="game" width="480" height="720"></canvas>
+    <p id="info">操作: ← → または A / D で移動。スペースまたはタップで砲撃。Enter でリスタート。敵を撃ち落とし続けて落下速度の上昇に耐えましょう。敵が地面に到達したら敗北です。</p>
+    <script>
+    (function () {
+        const ENEMY_WIDTH = 220;
+        const ENEMY_ASPECT = 1477 / 1108;
+        const ENEMY_VY_START = 120;
+        const ENEMY_VY_GAIN = 28;
+        const ENEMY_ACCEL = 45;
+        const PLAYER_SPEED = 380;
+        const PLAYER_WIDTH = 50;
+        const PLAYER_HEIGHT = 24;
+        const PLAYER_BOTTOM_OFFSET = 20;
+        const BULLET_SPEED = 480;
+        const BULLET_RADIUS = 6;
+        const FIRE_COOLDOWN_MS = 150;
+        const HIT_RADIUS_PADDING = 6;
+        const FLASH_DURATION_MS = 120;
+        const EXPLOSION_PARTICLES = 9;
+        const EXPLOSION_SPEED = 180;
+        const EXPLOSION_LIFE_BASE = 0.35;
+        const EXPLOSION_LIFE_VARIANCE = 0.25;
+        const PARTICLE_GRAVITY = 120;
+        const STAR_COUNT = 70;
+        const TOUCH_DEAD_ZONE = 0.12;
+        const TIME_DIFFICULTY_FACTOR = 0.02;
+        const MAX_DIFFICULTY = 4;
+
+        const canvas = document.getElementById("game");
+        const ctx = canvas.getContext("2d");
+        const scoreLabel = document.getElementById("score");
+        const livesLabel = document.getElementById("lives");
+        const levelLabel = document.getElementById("level");
+        const bestLabel = document.getElementById("best");
+        const statusLabel = document.getElementById("status");
+
+        const WIDTH = canvas.width;
+        const HEIGHT = canvas.height;
+
+        const keys = { left: false, right: false, shoot: false };
+        const pointer = { move: 0, movePointerId: null, shootActive: false, shootingIds: new Set() }; // タッチ操作の状態
+        const stars = Array.from({ length: STAR_COUNT }, () => ({
+            x: Math.random() * WIDTH,
+            y: Math.random() * HEIGHT,
+            speed: 20 + Math.random() * 50,
+            size: 0.8 + Math.random() * 1.2
+        }));
+
+        const enemySprite = {
+            image: new Image(),
+            width: ENEMY_WIDTH,
+            height: Math.round(ENEMY_WIDTH * ENEMY_ASPECT),
+            ready: false
+        };
+        enemySprite.image.src = "./enemy.jpg";
+        enemySprite.image.addEventListener("load", () => {
+            enemySprite.ready = true;
+        });
+        enemySprite.image.addEventListener("error", () => {
+            enemySprite.ready = false;
+        });
+
+        const state = {
+            player: {
+                x: WIDTH / 2,
+                y: HEIGHT - PLAYER_BOTTOM_OFFSET - PLAYER_HEIGHT / 2,
+                width: PLAYER_WIDTH,
+                height: PLAYER_HEIGHT,
+                speed: PLAYER_SPEED
+            },
+            bullets: [],
+            enemy: null,
+            particles: [],
+            flashes: [],
+            fadingEnemies: [],
+            score: 0,
+            lives: 3,
+            wave: 1,
+            kills: 0,
+            lastShot: 0,
+            status: "playing",
+            elapsed: 0
+        };
+
+        let bestScore = 0;
+        try {
+            bestScore = Number(localStorage.getItem("canvas-shooter-best") || 0);
+        } catch (err) {
+            bestScore = 0;
+        }
+        bestLabel.textContent = bestScore;
+
+        function updateHud() {
+            scoreLabel.textContent = state.score;
+            livesLabel.textContent = state.lives;
+            levelLabel.textContent = state.wave;
+            bestLabel.textContent = bestScore;
+            statusLabel.textContent = state.status;
+        }
+
+        function resetGame() {
+            state.bullets.length = 0;
+            state.enemy = null;
+            state.particles.length = 0;
+            state.flashes.length = 0;
+            state.fadingEnemies.length = 0;
+            pointer.shootingIds.clear();
+            pointer.shootActive = false;
+            pointer.movePointerId = null;
+            pointer.move = 0;
+            state.score = 0;
+            state.lives = 3;
+            state.wave = 1;
+            state.kills = 0;
+            state.lastShot = 0;
+            state.status = "playing";
+            state.elapsed = 0;
+            state.player.x = WIDTH / 2;
+            state.player.y = HEIGHT - PLAYER_BOTTOM_OFFSET - state.player.height / 2;
+            updateHud();
+            spawnEnemy();
+        }
+
+        function getDifficultyMultiplier() {
+            return Math.min(1 + state.elapsed * TIME_DIFFICULTY_FACTOR, MAX_DIFFICULTY);
+        }
+
+        function spawnEnemy() {
+            if (state.status !== "playing") {
+                return;
+            }
+            const width = enemySprite.width;
+            const height = enemySprite.height;
+            const x = Math.random() * (WIDTH - width);
+            const difficulty = getDifficultyMultiplier();
+            const vy = (ENEMY_VY_START + state.wave * ENEMY_VY_GAIN) * difficulty;
+            state.enemy = { x, y: -height, width, height, vy };
+        }
+
+        function spawnExplosion(x, y, color) {
+            for (let i = 0; i < EXPLOSION_PARTICLES; i += 1) {
+                state.particles.push({
+                    x,
+                    y,
+                    vx: (Math.random() - 0.5) * EXPLOSION_SPEED,
+                    vy: (Math.random() - 0.6) * EXPLOSION_SPEED,
+                    size: 1 + Math.random() * 2,
+                    life: EXPLOSION_LIFE_BASE + Math.random() * EXPLOSION_LIFE_VARIANCE,
+                    age: 0,
+                    color
+                });
+            }
+        }
+
+        function addFlash() {
+            state.flashes.push({ age: 0, life: FLASH_DURATION_MS / 1000 });
+        }
+
+        function queueFadingEnemy(enemy) {
+            state.fadingEnemies.push({ ...enemy, alpha: 1, age: 0, life: 0.3 });
+        }
+
+        function rectsOverlap(a, b) {
+            return a.x < b.x + b.width &&
+                a.x + a.width > b.x &&
+                a.y < b.y + b.height &&
+                a.y + a.height > b.y;
+        }
+
+        function circleHitsRect(circle, rect) {
+            const radius = circle.radius + HIT_RADIUS_PADDING;
+            const closestX = Math.max(rect.x, Math.min(circle.x, rect.x + rect.width));
+            const closestY = Math.max(rect.y, Math.min(circle.y, rect.y + rect.height));
+            const dx = circle.x - closestX;
+            const dy = circle.y - closestY;
+            return dx * dx + dy * dy <= radius * radius;
+        }
+
+        function attemptShoot(timestamp) {
+            if (state.status !== "playing" || timestamp - state.lastShot < FIRE_COOLDOWN_MS) {
+                return;
+            }
+            const player = state.player;
+            state.bullets.push({
+                x: player.x,
+                y: player.y - player.height / 2 - BULLET_RADIUS,
+                radius: BULLET_RADIUS,
+                vy: -BULLET_SPEED
+            });
+            state.lastShot = timestamp;
+        }
+
+        function updatePointerMoveDirection(event) {
+            const rect = canvas.getBoundingClientRect();
+            const relativeX = (event.clientX - rect.left) / rect.width;
+            if (relativeX > 0.5 - TOUCH_DEAD_ZONE && relativeX < 0.5 + TOUCH_DEAD_ZONE) {
+                pointer.move = 0;
+            } else {
+                pointer.move = relativeX < 0.5 ? -1 : 1;
+            }
+        }
+
+        function releasePointer(event) {
+            pointer.shootingIds.delete(event.pointerId);
+            pointer.shootActive = pointer.shootingIds.size > 0;
+            if (pointer.movePointerId === event.pointerId) {
+                pointer.movePointerId = null;
+                pointer.move = 0;
+            }
+        }
+
+        document.addEventListener("keydown", (e) => {
+            if (e.code === "ArrowLeft" || e.code === "KeyA") {
+                keys.left = true;
+            } else if (e.code === "ArrowRight" || e.code === "KeyD") {
+                keys.right = true;
+            } else if (e.code === "Space") {
+                keys.shoot = true;
+                attemptShoot(performance.now());
+                if (state.status === "playing") {
+                    e.preventDefault();
+                }
+            } else if (e.code === "Enter" || e.code === "NumpadEnter") {
+                resetGame();
+            }
+        });
+
+        document.addEventListener("keyup", (e) => {
+            if (e.code === "ArrowLeft" || e.code === "KeyA") {
+                keys.left = false;
+            } else if (e.code === "ArrowRight" || e.code === "KeyD") {
+                keys.right = false;
+            } else if (e.code === "Space") {
+                keys.shoot = false;
+            }
+        });
+
+        canvas.addEventListener("pointerdown", (e) => {
+            pointer.shootingIds.add(e.pointerId);
+            pointer.shootActive = true;
+            if (pointer.movePointerId === null) {
+                pointer.movePointerId = e.pointerId;
+                updatePointerMoveDirection(e);
+            }
+            attemptShoot(performance.now());
+            canvas.setPointerCapture?.(e.pointerId);
+        });
+
+        canvas.addEventListener("pointermove", (e) => {
+            if (e.pointerId === pointer.movePointerId) {
+                updatePointerMoveDirection(e);
+            }
+        });
+
+        canvas.addEventListener("pointerup", (e) => {
+            releasePointer(e);
+            canvas.releasePointerCapture?.(e.pointerId);
+        });
+
+        canvas.addEventListener("pointercancel", releasePointer);
+        canvas.addEventListener("pointerleave", releasePointer);
+
+        function update(delta, timestamp) {
+            stars.forEach((star) => {
+                star.y += star.speed * delta;
+                if (star.y > HEIGHT) {
+                    star.y = -4;
+                    star.x = Math.random() * WIDTH;
+                }
+            });
+
+            if (state.status !== "playing") {
+                updateParticles(delta);
+                updateFlashes(delta);
+                updateFadingEnemies(delta);
+                return;
+            }
+
+            state.elapsed += delta;
+            const difficulty = getDifficultyMultiplier();
+
+            const player = state.player;
+            const keyMove = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+            const combinedMove = keyMove + pointer.move;
+            const moveDir = combinedMove > 0 ? 1 : combinedMove < 0 ? -1 : 0;
+            player.x += moveDir * player.speed * delta;
+            player.x = Math.max(player.width / 2, Math.min(WIDTH - player.width / 2, player.x));
+            player.y = HEIGHT - PLAYER_BOTTOM_OFFSET - player.height / 2;
+
+            if (keys.shoot || pointer.shootActive) {
+                attemptShoot(timestamp);
+            }
+
+            for (let i = state.bullets.length - 1; i >= 0; i -= 1) {
+                const bullet = state.bullets[i];
+                bullet.y += bullet.vy * delta;
+                if (bullet.y + bullet.radius < 0) {
+                    state.bullets.splice(i, 1);
+                }
+            }
+
+            if (!state.enemy) {
+                spawnEnemy();
+            }
+
+            if (state.enemy) {
+                state.enemy.vy += ENEMY_ACCEL * difficulty * delta;
+                state.enemy.y += state.enemy.vy * delta;
+
+                const enemyBox = {
+                    x: state.enemy.x,
+                    y: state.enemy.y,
+                    width: state.enemy.width,
+                    height: state.enemy.height
+                };
+
+                for (let j = state.bullets.length - 1; j >= 0; j -= 1) {
+                    const bullet = state.bullets[j];
+                    const circle = { x: bullet.x, y: bullet.y, radius: bullet.radius };
+                    if (circleHitsRect(circle, enemyBox)) {
+                        state.bullets.splice(j, 1);
+                        spawnExplosion(state.enemy.x + state.enemy.width / 2, state.enemy.y + state.enemy.height / 2, "#f1d36b");
+                        addFlash();
+                        queueFadingEnemy({ ...state.enemy });
+                        state.enemy = null;
+                        state.score += 1;
+                        state.kills += 1;
+                        state.wave = 1 + Math.floor(state.kills / 2);
+                        if (state.score > bestScore) {
+                            bestScore = state.score;
+                            try {
+                                localStorage.setItem("canvas-shooter-best", String(bestScore));
+                            } catch (err) {
+                                /* ignore storage issues */
+                            }
+                        }
+                        updateHud();
+                        spawnEnemy();
+                        break;
+                    }
+                }
+
+                if (state.enemy) {
+                    const playerHitBox = {
+                        x: player.x - player.width / 2,
+                        y: player.y - player.height / 2,
+                        width: player.width,
+                        height: player.height
+                    };
+                    if (rectsOverlap(enemyBox, playerHitBox)) {
+                        spawnExplosion(player.x, player.y, "#ff7f7f");
+                        addFlash();
+                        queueFadingEnemy({ ...state.enemy });
+                        state.enemy = null;
+                        damagePlayer();
+                        if (state.status === "playing") {
+                            spawnEnemy();
+                        }
+                    } else if (state.enemy.y + state.enemy.height >= HEIGHT) {
+                        const groundedEnemy = { ...state.enemy, y: HEIGHT - state.enemy.height };
+                        queueFadingEnemy(groundedEnemy);
+                        addFlash();
+                        state.enemy = null;
+                        state.lives = 0;
+                        state.status = "lose";
+                        updateHud();
+                    }
+                }
+            }
+
+            updateParticles(delta);
+            updateFlashes(delta);
+            updateFadingEnemies(delta);
+        }
+
+        function updateParticles(delta) {
+            for (let i = state.particles.length - 1; i >= 0; i -= 1) {
+                const p = state.particles[i];
+                p.x += p.vx * delta;
+                p.y += p.vy * delta;
+                p.vy += PARTICLE_GRAVITY * delta;
+                p.age += delta;
+                if (p.age > p.life) {
+                    state.particles.splice(i, 1);
+                }
+            }
+        }
+
+        function updateFlashes(delta) {
+            for (let i = state.flashes.length - 1; i >= 0; i -= 1) {
+                const flash = state.flashes[i];
+                flash.age += delta;
+                if (flash.age > flash.life) {
+                    state.flashes.splice(i, 1);
+                }
+            }
+        }
+
+        function updateFadingEnemies(delta) {
+            for (let i = state.fadingEnemies.length - 1; i >= 0; i -= 1) {
+                const fading = state.fadingEnemies[i];
+                fading.age += delta;
+                fading.alpha = Math.max(0, 1 - fading.age / fading.life);
+                if (fading.age > fading.life) {
+                    state.fadingEnemies.splice(i, 1);
+                }
+            }
+        }
+
+        function damagePlayer() {
+            if (state.status !== "playing") {
+                return;
+            }
+            state.lives -= 1;
+            if (state.lives <= 0) {
+                state.lives = 0;
+                state.status = "lose";
+            }
+            updateHud();
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, WIDTH, HEIGHT);
+
+            const grad = ctx.createLinearGradient(0, 0, 0, HEIGHT);
+            grad.addColorStop(0, "rgba(32, 52, 72, 0.5)");
+            grad.addColorStop(1, "rgba(10, 18, 30, 0.9)");
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+            ctx.fillStyle = "rgba(255,255,255,0.6)";
+            stars.forEach((star) => {
+                ctx.fillRect(star.x, star.y, star.size, star.size);
+            });
+
+            ctx.fillStyle = "#6ce1ff";
+            state.bullets.forEach((bullet) => {
+                ctx.beginPath();
+                ctx.arc(bullet.x, bullet.y, bullet.radius, 0, Math.PI * 2);
+                ctx.fill();
+            });
+
+            ctx.save();
+            ctx.translate(state.player.x, state.player.y);
+            ctx.fillStyle = "#58a0ff";
+            ctx.beginPath();
+            ctx.moveTo(0, -state.player.height / 2);
+            ctx.lineTo(state.player.width / 2, state.player.height / 2);
+            ctx.lineTo(-state.player.width / 2, state.player.height / 2);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+
+            if (state.enemy) {
+                drawEnemy(state.enemy, 1);
+            }
+
+            state.fadingEnemies.forEach((fading) => {
+                drawEnemy(fading, fading.alpha);
+            });
+
+            state.particles.forEach((p) => {
+                const lifeRatio = 1 - p.age / p.life;
+                ctx.fillStyle = `rgba(255,220,160,${lifeRatio.toFixed(2)})`;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+                ctx.fill();
+            });
+
+            state.flashes.forEach((flash) => {
+                const opacity = 0.4 * (1 - flash.age / flash.life);
+                ctx.fillStyle = `rgba(255,255,255,${opacity.toFixed(3)})`;
+                ctx.fillRect(0, 0, WIDTH, HEIGHT);
+            });
+
+            ctx.save();
+            ctx.fillStyle = "rgba(230, 240, 255, 0.85)";
+            ctx.textAlign = "center";
+            ctx.font = "14px 'Segoe UI', sans-serif";
+            ctx.fillText("←/A ・ →/D ・ Space ・ Enter ・ Tap", WIDTH / 2, 26);
+            ctx.restore();
+
+            if (state.status === "lose") {
+                ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
+                ctx.fillRect(0, 0, WIDTH, HEIGHT);
+                ctx.fillStyle = "#ffffff";
+                ctx.textAlign = "center";
+                ctx.font = "bold 44px 'Segoe UI', sans-serif";
+                ctx.fillText("GAME OVER", WIDTH / 2, HEIGHT / 2 - 24);
+                ctx.font = "20px 'Segoe UI', sans-serif";
+                ctx.fillText("Enterキーで再スタート", WIDTH / 2, HEIGHT / 2 + 16);
+            }
+        }
+
+        function drawEnemy(enemy, alpha) {
+            ctx.save();
+            ctx.globalAlpha = alpha;
+            if (enemySprite.ready) {
+                ctx.drawImage(enemySprite.image, enemy.x, enemy.y, enemy.width, enemy.height);
+            } else {
+                const cx = enemy.x + enemy.width / 2;
+                const cy = enemy.y + enemy.height / 2;
+                const radius = Math.min(enemy.width, enemy.height) / 2;
+                ctx.fillStyle = "rgba(200, 210, 240, 0.85)";
+                ctx.beginPath();
+                ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = "rgba(130, 150, 220, 0.65)";
+                ctx.beginPath();
+                ctx.arc(cx, cy, radius * 0.55, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.restore();
+        }
+
+        let lastTime = performance.now();
+        function loop(timestamp) {
+            const delta = Math.min((timestamp - lastTime) / 1000, 0.035);
+            lastTime = timestamp;
+            update(delta, timestamp);
+            draw();
+            requestAnimationFrame(loop);
+        }
+
+        resetGame();
+        requestAnimationFrame(loop);
+    }());
+    </script>
+</body>
+</html>
